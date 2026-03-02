@@ -1,0 +1,343 @@
+/**********************************************************************
+        PROJET : BATEAU AUTONOME DE TRANSPORT
+        Carte : Arduino UNO
+
+Ce programme permet au bateau de :
+ - attendre un signal lumineux de départ
+ - naviguer seul dans un chenal
+ - rester centré entre les parois
+ - garder une direction stable
+ - détecter une zone d’arrêt
+ - ralentir puis s’arrêter automatiquement
+
+Chaque partie du code est expliquée afin qu’une personne
+n’ayant jamais programmé puisse comprendre le fonctionnement.
+**********************************************************************/
+
+#include <Wire.h>                 // Communication I2C
+#include <Adafruit_TCS34725.h>    // Capteur couleur
+#include <Adafruit_BNO055.h>      // Centrale inertielle
+
+/*************************************************************
+                    ETATS DU SYSTEME
+Le bateau fonctionne comme une machine d’état.
+Il peut se trouver dans plusieurs situations.
+*************************************************************/
+
+enum EtatSysteme {
+  ATTENTE_DEPART,     // bateau immobile
+  NAVIGATION,         // déplacement autonome
+  APPROCHE_ARRET,     // ralentissement
+  ARRET               // bateau arrêté
+};
+
+EtatSysteme etat = ATTENTE_DEPART;
+
+
+/*************************************************************
+                    DRIVER MOTEUR TB6612
+Ces broches permettent de commander les moteurs.
+*************************************************************/
+
+#define STBY 4   // Active ou coupe les moteurs
+
+// Moteur gauche
+#define AIN1 7
+#define AIN2 8
+#define PWMA 5
+
+// Moteur droit
+#define BIN1 9
+#define BIN2 10
+#define PWMB 6
+
+
+/*************************************************************
+                    CAPTEURS ULTRASON
+Mesurent la distance aux murs du chenal.
+*************************************************************/
+
+#define TRIG_G 11
+#define ECHO_G 12
+
+#define TRIG_D 13
+#define ECHO_D A0
+
+float DIST_MIN = 12.0;   // distance minimale sécurité
+
+
+/*************************************************************
+                    ENCODEURS MOTEURS
+Permettent de compter les rotations moteurs.
+*************************************************************/
+
+#define ENC_G 2
+#define ENC_D 3
+
+volatile long ticksG = 0;
+volatile long ticksD = 0;
+
+// appel automatique quand moteur tourne
+void ISR_G(){ ticksG++; }
+void ISR_D(){ ticksD++; }
+
+
+/*************************************************************
+                    CAPTEURS PRINCIPAUX
+*************************************************************/
+
+// Centrale inertielle → orientation bateau
+Adafruit_BNO055 imu = Adafruit_BNO055();
+
+// Capteur couleur → faisceaux lumineux
+Adafruit_TCS34725 rgb =
+Adafruit_TCS34725(
+TCS34725_INTEGRATIONTIME_50MS,
+TCS34725_GAIN_4X);
+
+
+/*************************************************************
+                    PARAMETRES NAVIGATION
+*************************************************************/
+
+float angleReference = 0;   // direction initiale
+
+int vitesseBase = 130;      // vitesse normale
+int vitesseApproche = 70;   // vitesse lente
+
+
+/*************************************************************
+        MESURE DISTANCE ULTRASON
+Envoie une onde sonore puis mesure le retour.
+*************************************************************/
+float distanceUS(int trig,int echo)
+{
+  digitalWrite(trig,LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(trig,HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trig,LOW);
+
+  long duree = pulseIn(echo,HIGH,30000);
+
+  // si aucune mesure reçue
+  if(duree==0) return -1;
+
+  // conversion temps → distance
+  return duree*0.034/2.0;
+}
+
+
+/*************************************************************
+            DETECTION FAISCEAU VERT
+*************************************************************/
+bool faisceauVert()
+{
+  uint16_t r,g,b,c;
+  rgb.getRawData(&r,&g,&b,&c);
+
+  // si le vert domine → départ
+  return (g>r && g>b && g>200);
+}
+
+
+/*************************************************************
+            DETECTION FAISCEAU ROUGE
+*************************************************************/
+bool faisceauRouge()
+{
+  uint16_t r,g,b,c;
+  rgb.getRawData(&r,&g,&b,&c);
+
+  return (r>g && r>b && r>200);
+}
+
+
+/*************************************************************
+                CONTROLE DES MOTEURS
+Permet d’imposer une vitesse aux moteurs.
+*************************************************************/
+void moteurs(int gauche,int droite)
+{
+  digitalWrite(STBY,HIGH); // active driver
+
+  // sens rotation moteur gauche
+  digitalWrite(AIN1,HIGH);
+  digitalWrite(AIN2,LOW);
+
+  // sens rotation moteur droit
+  digitalWrite(BIN1,HIGH);
+  digitalWrite(BIN2,LOW);
+
+  // vitesse PWM
+  analogWrite(PWMA,constrain(abs(gauche),0,255));
+  analogWrite(PWMB,constrain(abs(droite),0,255));
+}
+
+
+/*************************************************************
+                ARRET COMPLET
+*************************************************************/
+void stopMoteurs()
+{
+  digitalWrite(STBY,LOW);
+}
+
+
+/*************************************************************
+        CORRECTION POSITION DANS LE CHENAL
+Compare distance gauche et droite.
+*************************************************************/
+float correctionChenal(float dG,float dD)
+{
+  if(dG<0 || dD<0) return 0;
+
+  // différence = erreur de centrage
+  return (dG-dD)*4.0;
+}
+
+
+/*************************************************************
+        CORRECTION ORIENTATION (IMU)
+Maintient le bateau droit.
+*************************************************************/
+float correctionIMU(float angle)
+{
+  float erreur = angle-angleReference;
+
+  if(erreur>180) erreur-=360;
+  if(erreur<-180) erreur+=360;
+
+  return erreur*3.0;
+}
+
+
+/*************************************************************
+                NAVIGATION AUTONOME
+*************************************************************/
+void navigation()
+{
+  float dG = distanceUS(TRIG_G,ECHO_G);
+  float dD = distanceUS(TRIG_D,ECHO_D);
+
+  float angle =
+  imu.getVector(
+  Adafruit_BNO055::VECTOR_EULER).x();
+
+  // somme des corrections
+  float corr =
+      correctionChenal(dG,dD)
+    + correctionIMU(angle);
+
+  moteurs(
+    vitesseBase + corr,
+    vitesseBase - corr
+  );
+}
+
+
+/*************************************************************
+                PHASE APPROCHE
+Ralentissement avant arrêt.
+*************************************************************/
+void approche()
+{
+  moteurs(vitesseApproche,
+           vitesseApproche);
+}
+
+
+/*************************************************************
+                        SETUP
+Initialisation exécutée UNE SEULE FOIS.
+*************************************************************/
+void setup()
+{
+  Serial.begin(9600);
+
+  pinMode(STBY,OUTPUT);
+
+  pinMode(AIN1,OUTPUT);
+  pinMode(AIN2,OUTPUT);
+  pinMode(BIN1,OUTPUT);
+  pinMode(BIN2,OUTPUT);
+
+  pinMode(TRIG_G,OUTPUT);
+  pinMode(ECHO_G,INPUT);
+  pinMode(TRIG_D,OUTPUT);
+  pinMode(ECHO_D,INPUT);
+
+  attachInterrupt(
+    digitalPinToInterrupt(ENC_G),
+    ISR_G,RISING);
+
+  attachInterrupt(
+    digitalPinToInterrupt(ENC_D),
+    ISR_D,RISING);
+
+  Wire.begin();
+
+  imu.begin();
+  rgb.begin();
+
+  stopMoteurs();
+}
+
+
+/*************************************************************
+                        LOOP
+Boucle principale exécutée en permanence.
+*************************************************************/
+void loop()
+{
+  switch(etat)
+  {
+
+    // bateau attend signal vert
+    case ATTENTE_DEPART:
+
+      if(faisceauVert())
+      {
+        // mémorise direction initiale
+        angleReference =
+        imu.getVector(
+        Adafruit_BNO055::VECTOR_EULER).x();
+
+        etat = NAVIGATION;
+      }
+    break;
+
+
+    // déplacement autonome
+    case NAVIGATION:
+
+      navigation();
+
+      if(faisceauRouge())
+        etat = APPROCHE_ARRET;
+
+    break;
+
+
+    // ralentissement
+    case APPROCHE_ARRET:
+
+      approche();
+      delay(1500);
+      etat = ARRET;
+
+    break;
+
+
+    // arrêt complet
+    case ARRET:
+
+      stopMoteurs();
+      delay(4000);
+
+      etat = ATTENTE_DEPART;
+
+    break;
+  }
+}
